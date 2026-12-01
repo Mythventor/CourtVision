@@ -277,3 +277,61 @@ def test_court_lines_drawn_into_image():
     green = img[:, :, 1] > 0
     assert green[:, W // 2 - 2: W // 2 + 3].any(axis=1).mean() > 0.9   # half-court line
     assert green[H // 2, :].sum() > 4                                  # circles cross the middle
+
+
+# --- team colors and box filters -------------------------------------------------
+
+WOOD, RED_JERSEY, WHITE_JERSEY = (70, 125, 185), (40, 40, 200), (215, 220, 220)   # BGR
+
+
+def _player(img, x, y, jersey, w=40, h=100, rng=None):
+    """A player: jersey with a dark number and skin arms, dark shorts, standing on wood."""
+    cv2.rectangle(img, (x, y), (x + w, y + int(0.5 * h)), jersey, -1)                 # torso
+    cv2.rectangle(img, (x + w // 3, y + int(0.2 * h)), (x + 2 * w // 3, y + int(0.35 * h)),
+                  (40, 60, 30), -1)                                                    # number
+    cv2.rectangle(img, (x - 6, y + 5), (x, y + int(0.45 * h)), (90, 120, 170), -1)     # arm
+    cv2.rectangle(img, (x, y + int(0.5 * h)), (x + w, y + h), (40, 40, 40), -1)        # legs
+    return np.array([x - 6, y, x + w, y + h], float)
+
+
+def test_jersey_colors_split_red_and_white_teams():
+    from courtvision.teams import cluster_teams, jersey_color, lab_to_bgr
+
+    rng = np.random.default_rng(1)
+    feats = {}
+    track = 0
+    for team, jersey in ((0, RED_JERSEY), (1, WHITE_JERSEY)):
+        for _ in range(5):
+            track += 1
+            feats[track] = []
+            for _ in range(6):   # several frames per track, varying lighting
+                img = np.full((360, 640, 3), WOOD, np.uint8)
+                shade = rng.uniform(0.75, 1.05)
+                c = tuple(int(min(255, v * shade)) for v in jersey)
+                box = _player(img, int(rng.integers(50, 550)), int(rng.integers(40, 200)), c)
+                img = np.clip(img.astype(int) + rng.integers(-12, 12, img.shape), 0, 255).astype(np.uint8)
+                feats[track].append(jersey_color(img, box))
+    labels, colors = cluster_teams(feats)
+    reds = {labels[t] for t in range(1, 6)}
+    whites = {labels[t] for t in range(6, 11)}
+    assert len(reds) == 1 and len(whites) == 1 and reds != whites
+    red_bgr = lab_to_bgr(colors[reds.pop()])
+    assert red_bgr[2] > red_bgr[0] + 60                 # the red team is drawn red
+
+
+def test_plausible_size_drops_giant_boxes():
+    from courtvision.pipeline import plausible_size
+
+    boxes = np.array([[100, 300, 140, 400], [200, 310, 245, 405], [300, 290, 338, 392],
+                      [500, 200, 700, 520]], float)     # last: curtain + scorer's table
+    np.testing.assert_array_equal(plausible_size(boxes, 720, 2.2), [True, True, True, False])
+    lone = np.array([[0, 0, 100, 500]], float)          # one box, 70% of frame height
+    assert not plausible_size(lone, 720, 2.2)[0]
+
+
+def test_tracking_reports_stage_timing(tmp_path, config):
+    clip = make_clip(tmp_path / "t.mp4")
+    result = process_video(clip, config, detector=FakeDetector(), court_mapper=lambda f: H_FAKE)
+    timing = result.tracking.stats["ms_per_frame"]
+    assert set(timing) == {"decode", "detection", "court", "tracking"}
+    assert set(result.tracking.stats["dropped"]) == {"cut_off", "too_big", "off_court"}

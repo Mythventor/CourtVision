@@ -62,8 +62,19 @@ def summary_markdown(result) -> str:
         f"- Court mapped in {s.get('court_mapped', 0):.0%} of analyzed frames"
         + ("" if s.get("court_mapped") else
            " (set up the court for this video under *Court setup* to get the 2D panel)"),
-        f"- Off-court detections dropped (spectators, bench, walls): {s.get('off_court_dropped', 0)}",
     ]
+    dropped = s.get("dropped")
+    if isinstance(dropped, dict):
+        lines.append(
+            f"- Boxes dropped: {dropped.get('cut_off', 0)} cut off at the frame edge, "
+            f"{dropped.get('too_big', 0)} too big for a person, "
+            f"{dropped.get('off_court', 0)} off the court")
+    timing = s.get("ms_per_frame")
+    if timing:
+        parts = ", ".join(f"{k} {v:.0f} ms" for k, v in timing.items())
+        lines.append(f"- Time per analyzed frame: {parts}")
+    if s.get("detector_device"):
+        lines.append(f"- Detection ran on: {s['detector_device']}")
     if result.tracking.video != result.tracking.source:
         lines.append("- Analyzed a 720p copy of the selected range (saved with the results)")
     return "\n".join(lines)

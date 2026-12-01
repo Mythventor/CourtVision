@@ -21,7 +21,7 @@ import numpy as np
 from .events import EventLog
 from .jersey import JerseyVoter, read_number
 from .possession import FrameRecord, detect_events
-from .teams import cluster_teams, color_feature, torso_crop
+from .teams import cluster_teams, jersey_color, torso_crop
 from .video import VideoMeta, iter_frames, video_meta
 
 Progress = Callable[[float, str], None]
@@ -91,14 +91,17 @@ def run_tracking(
     detector=None,
     court_mapper=None,
     court_spec=None,
+    drop_off_court: bool | None = None,
 ) -> TrackingResult:
     """Detect and track players/ball/hoop, map the court, collect jersey colors.
 
     `detector` defaults to the Roboflow model from the config. `court_mapper` maps a frame
     to an image -> court homography (e.g. a CalibratedCourtMapper); by default it is the
     court keypoint model when `court.method` is "model", otherwise none (no 2D panel).
-    `court_spec` is the court the mapper maps onto. Tests pass fakes. Jersey reading is
-    off until `jersey.read_number` is implemented.
+    `court_spec` is the court the mapper maps onto. `drop_off_court` drops boxes whose
+    feet map off the court (default: `court.drop_off_court`; "auto" means only with a
+    manual court setup, which the user checked). Tests pass fakes. Jersey reading is off
+    until `jersey.read_number` is implemented.
     """
     from .court import CourtMapper, CourtSpec
     from .tracking import make_tracker
@@ -127,33 +130,56 @@ def run_tracking(
     H = None
 
     court = court_spec or CourtSpec.from_config(config["court"])
-    # Off by default: with a wrong court mapping it would drop real players
-    drop_off_court = config["court"].get("drop_off_court", False)
+    if drop_off_court is None:
+        setting = config["court"].get("drop_off_court", "auto")
+        # auto: only with a manual court setup (a wrong mapping would drop real players)
+        drop_off_court = court_spec is not None if setting == "auto" else bool(setting)
     slack = config["court"].get("off_court_slack_ft", 2.0)
     bottom_margin = config["detection"].get("bottom_margin", 0.01)
-    dropped = 0
+    max_size = config["detection"].get("max_size_vs_median", 2.2)
+    dropped = {"cut_off": 0, "too_big": 0, "off_court": 0}
+    timing = defaultdict(float)   # seconds spent per stage
+    clock = time.perf_counter
 
-    for n, (idx, t, frame) in enumerate(iter_frames(video_path, stride, start_s, end)):
+    frames_iter = iter(iter_frames(video_path, stride, start_s, end))
+    n = -1
+    while True:
+        t0 = clock()
+        try:
+            idx, t, frame = next(frames_iter)
+        except StopIteration:
+            break
+        n += 1
+        t1 = clock()
         dets = detector(frame)
+        t2 = clock()
         if n % every_n == 0:
             H = court_mapper(frame)
+        t3 = clock()
         candidates = dets.players
         if len(candidates):
             keep = feet_visible(candidates.xyxy, frame.shape[0], bottom_margin)
+            dropped["cut_off"] += int((~keep).sum())
+            size_ok = plausible_size(candidates.xyxy, frame.shape[0], max_size)
+            dropped["too_big"] += int((keep & ~size_ok).sum())
+            keep &= size_ok
             if H is not None and drop_off_court:
-                keep &= feet_on_court(candidates.xyxy, H, court, slack)
-            dropped += int((~keep).sum())
+                on_court = feet_on_court(candidates.xyxy, H, court, slack)
+                dropped["off_court"] += int((keep & ~on_court).sum())
+                keep &= on_court
             candidates = candidates[keep]
         players = tracker(candidates)
         track_ids = players.tracker_id if players.tracker_id is not None else np.zeros(0, int)
 
         for xyxy, track_id in zip(players.xyxy, track_ids):
-            crop = torso_crop(frame, xyxy)
-            feature = color_feature(crop)
-            if feature is not None:
-                colors[int(track_id)].append(feature)
+            colors[int(track_id)].append(jersey_color(frame, xyxy))
             if read_jerseys:
-                jerseys.add(int(track_id), read_number(crop))
+                jerseys.add(int(track_id), read_number(torso_crop(frame, xyxy)))
+        t4 = clock()
+        timing["decode"] += t1 - t0
+        timing["detection"] += t2 - t1
+        timing["court"] += t3 - t2
+        timing["tracking"] += t4 - t3
 
         ball = None
         if len(dets.ball):
@@ -185,9 +211,28 @@ def run_tracking(
         if frames else 0.0,
         "ball_found": round(sum(f.ball_xyxy is not None for f in result.frames) / frames, 3)
         if frames else 0.0,
-        "off_court_dropped": dropped,
+        "dropped": dropped,
+        # milliseconds per analyzed frame, per stage
+        "ms_per_frame": {k: round(1000 * v / frames, 1) for k, v in timing.items()}
+        if frames else {},
+        "detector_device": getattr(detector, "device", None),
     }
     return result
+
+
+def plausible_size(xyxy: np.ndarray, frame_height: int, max_vs_median: float) -> np.ndarray:
+    """Mask of boxes that are not far bigger than a person.
+
+    Drops boxes much taller or wider than the median player box in the frame (e.g. one
+    box around a curtain and the scorer's table), or, with few boxes, taller than 60%
+    of the frame.
+    """
+    w = xyxy[:, 2] - xyxy[:, 0]
+    h = xyxy[:, 3] - xyxy[:, 1]
+    keep = h <= 0.6 * frame_height
+    if len(xyxy) >= 3:
+        keep &= (h <= max_vs_median * np.median(h)) & (w <= max_vs_median * np.median(w))
+    return keep
 
 
 def feet_visible(xyxy: np.ndarray, frame_height: int, margin: float) -> np.ndarray:

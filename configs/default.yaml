@@ -21,7 +21,10 @@ detection:
   model_id: basketball-player-detection-3-ycjdo/4
   confidence: 0.3
   bottom_margin: 0.01          # drop player boxes touching the bottom edge (feet not visible)
-  max_size_vs_median: 2.2      # drop player boxes this much taller/wider than the median one
+  # Drop player boxes bigger than this (in feet, at the box's spot on the court). Needs the
+  # court mapping; without it only boxes taller than 60% of the frame are dropped.
+  max_height_ft: 9.5
+  max_width_ft: 7.0
   # Model class names for each role (a role can have several classes)
   classes:
     player: [player, player-in-possession, player-jump-shot, player-layup-dunk, player-shot-block]
@@ -96,6 +99,11 @@ court:
 tracking:
   track_activation_threshold: 0.25
   lost_track_buffer: 60
+  # Join a track that ends to one starting soon after on the same team, if the player
+  # could have run between the two spots (on the court; needs the court mapping beyond 1 s)
+  link_max_gap_s: 4
+  link_max_speed_ftps: 20
+  link_slack_ft: 4
 
 jersey:
   min_votes: 3                 # minimum readings before trusting a jersey number

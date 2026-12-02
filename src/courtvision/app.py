@@ -57,7 +57,10 @@ def summary_markdown(result) -> str:
         f"**Saved to** `{result.folder}`" + (" (reused saved tracks)" if result.reused else ""),
         f"- Analyzed frames: {s.get('frames')} in {s.get('seconds')} s "
         f"({s.get('frames_per_second')} frames/s)",
-        f"- Player tracks: {s.get('tracks')}",
+        f"- Player tracks: {s.get('tracks')}"
+        + (f" (joined from {s['tracks_before_joining']} pieces; "
+           f"{s.get('tracks_over_10s', '?')} last over 10 s)"
+           if "tracks_before_joining" in s else ""),
         f"- Ball found in {s.get('ball_found', 0):.0%} of analyzed frames",
         f"- Court mapped in {s.get('court_mapped', 0):.0%} of analyzed frames"
         + ("" if s.get("court_mapped") else

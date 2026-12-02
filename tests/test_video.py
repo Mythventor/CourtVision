@@ -68,6 +68,8 @@ def config(tmp_path):
     return merge(load_config(), {
         "output_dir": str(tmp_path / "outputs"),
         "video": {"frame_stride": 2, "proxy": False},
+        # H_FAKE is a top-down toy mapping: its 60 px "players" would be ~18 ft tall
+        "detection": {"max_height_ft": 100, "max_width_ft": 100},
         "court": {"every_n": 1, "template": [[0, 0], [94, 0], [94, 50], [0, 50]]},
         "render": {"width": 320, "panel_width": 240},
     })
@@ -277,3 +279,126 @@ def test_court_lines_drawn_into_image():
     green = img[:, :, 1] > 0
     assert green[:, W // 2 - 2: W // 2 + 3].any(axis=1).mean() > 0.9   # half-court line
     assert green[H // 2, :].sum() > 4                                  # circles cross the middle
+
+
+# --- team colors and box filters -------------------------------------------------
+
+WOOD, RED_JERSEY, WHITE_JERSEY = (70, 125, 185), (40, 40, 200), (215, 220, 220)   # BGR
+
+
+def _player(img, x, y, jersey, w=40, h=100, rng=None):
+    """A player: jersey with a dark number and skin arms, dark shorts, standing on wood."""
+    cv2.rectangle(img, (x, y), (x + w, y + int(0.5 * h)), jersey, -1)                 # torso
+    cv2.rectangle(img, (x + w // 3, y + int(0.2 * h)), (x + 2 * w // 3, y + int(0.35 * h)),
+                  (40, 60, 30), -1)                                                    # number
+    cv2.rectangle(img, (x - 6, y + 5), (x, y + int(0.45 * h)), (90, 120, 170), -1)     # arm
+    cv2.rectangle(img, (x, y + int(0.5 * h)), (x + w, y + h), (40, 40, 40), -1)        # legs
+    return np.array([x - 6, y, x + w, y + h], float)
+
+
+def test_jersey_colors_split_red_and_white_teams():
+    from courtvision.teams import cluster_teams, jersey_color, lab_to_bgr
+
+    rng = np.random.default_rng(1)
+    feats = {}
+    track = 0
+    for team, jersey in ((0, RED_JERSEY), (1, WHITE_JERSEY)):
+        for _ in range(5):
+            track += 1
+            feats[track] = []
+            for _ in range(6):   # several frames per track, varying lighting
+                img = np.full((360, 640, 3), WOOD, np.uint8)
+                shade = rng.uniform(0.75, 1.05)
+                c = tuple(int(min(255, v * shade)) for v in jersey)
+                box = _player(img, int(rng.integers(50, 550)), int(rng.integers(40, 200)), c)
+                img = np.clip(img.astype(int) + rng.integers(-12, 12, img.shape), 0, 255).astype(np.uint8)
+                feats[track].append(jersey_color(img, box))
+    labels, colors = cluster_teams(feats)
+    reds = {labels[t] for t in range(1, 6)}
+    whites = {labels[t] for t in range(6, 11)}
+    assert len(reds) == 1 and len(whites) == 1 and reds != whites
+    red_bgr = lab_to_bgr(colors[reds.pop()])
+    assert red_bgr[2] > red_bgr[0] + 60                 # the red team is drawn red
+
+
+def _camera(position=(42.0, -20.0, 15.0), target=(42.0, 25.0, 0.0), f=1000.0):
+    """Pinhole camera (court feet, z up) looking at the court: project() and image->court H."""
+    K = np.array([[f, 0, 640], [0, f, 360], [0, 0, 1.0]])
+    c = np.asarray(position, float)
+    fwd = np.asarray(target, float) - c
+    fwd /= np.linalg.norm(fwd)
+    right = np.cross(fwd, [0, 0, 1.0])
+    right /= np.linalg.norm(right)
+    down = np.cross(fwd, right)
+    R = np.stack([right, down, fwd])
+    t = -R @ c
+
+    def project(x, y, z=0.0):
+        p = K @ (R @ np.array([x, y, z]) + t)
+        return p[:2] / p[2]
+
+    H_court_to_img = K @ np.column_stack([R[:, 0], R[:, 1], t])
+    return project, np.linalg.inv(H_court_to_img)
+
+
+def _person_box(project, x, y, height_ft=6.0, width_ft=2.0):
+    foot, head = project(x, y), project(x, y, height_ft)
+    half = width_ft / 2 * (foot[1] - head[1]) / height_ft
+    return [foot[0] - half, head[1], foot[0] + half, foot[1]]
+
+
+def test_plausible_size_judges_boxes_in_feet():
+    from courtvision.pipeline import pixels_per_foot, plausible_size
+
+    project, H = _camera()
+    near = _person_box(project, 42, 3)        # big in the image: close to the camera
+    far = _person_box(project, 15, 46)        # small: far corner
+    jump = _person_box(project, 60, 20, height_ft=8.5)
+    giant = _person_box(project, 30, 10, height_ft=16, width_ft=10)  # curtain + table
+    boxes = np.array([near, far, jump, giant])
+    assert boxes[0, 3] - boxes[0, 1] > 2 * (boxes[1, 3] - boxes[1, 1])
+    np.testing.assert_array_equal(plausible_size(boxes, 720, H), [True, True, True, False])
+
+    feet = np.column_stack([(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]])
+    est_ft = (boxes[:2, 3] - boxes[:2, 1]) / pixels_per_foot(feet[:2], H)
+    np.testing.assert_allclose(est_ft, 6.0, rtol=0.2)   # scale is close to a person's
+
+    lone = np.array([[0, 0, 100, 500]], float)          # no mapping: 70% of frame height
+    assert not plausible_size(lone, 720)[0]
+    assert plausible_size(np.array([near]), 720)[0]
+
+
+def test_link_tracks_joins_broken_pieces():
+    from courtvision.linking import link_tracks, relabel_frames
+    from courtvision.possession import FrameRecord
+
+    H = np.diag([0.1, 0.1, 1.0])               # 10 px per foot
+    pieces = {                                  # id: (team, [(t, feet x ft, y ft)])
+        1: (0, [(0.0, 10, 20), (0.5, 11, 20), (1.0, 12, 20)]),
+        2: (0, [(2.0, 14, 20), (2.5, 15, 20)]),          # continues 1 after 1 s
+        3: (0, [(2.0, 80, 20)]),                         # too far to be 1
+        4: (1, [(1.5, 13, 21)]),                         # other team
+        5: (0, [(0.0, 70, 30), (0.5, 70, 30), (1.0, 70, 30)]),
+        6: (0, [(1.5, 71, 30), (2.0, 72, 30)]),          # continues 5
+    }
+    by_time: dict[float, list] = {}
+    for tid, (_, obs) in pieces.items():
+        for t, x, y in obs:
+            by_time.setdefault(t, []).append((tid, [10 * x - 10, 10 * y - 60, 10 * x + 10, 10 * y]))
+    frames = [FrameRecord(frame=i, t=t, player_xyxy=np.array([b for _, b in obs], float),
+                          player_track_ids=np.array([i for i, _ in obs]), ball_xyxy=None,
+                          hoop_xyxy=np.zeros((0, 4)), court_H=H)
+              for i, (t, obs) in enumerate(sorted(by_time.items()))]
+
+    chain = link_tracks(frames, {tid: team for tid, (team, _) in pieces.items()})
+    assert chain == {1: 1, 2: 1, 3: 3, 4: 4, 5: 5, 6: 5}
+    relabel_frames(frames, chain)
+    assert sorted({int(i) for f in frames for i in f.player_track_ids}) == [1, 3, 4, 5]
+
+
+def test_tracking_reports_stage_timing(tmp_path, config):
+    clip = make_clip(tmp_path / "t.mp4")
+    result = process_video(clip, config, detector=FakeDetector(), court_mapper=lambda f: H_FAKE)
+    timing = result.tracking.stats["ms_per_frame"]
+    assert set(timing) == {"decode", "detection", "court", "tracking"}
+    assert set(result.tracking.stats["dropped"]) == {"cut_off", "too_big", "off_court"}

@@ -35,6 +35,7 @@ re-processing video.
 | `src/courtvision/video.py` | Read frames with a stride |
 | `src/courtvision/detection.py` | Roboflow detector (players, ball, hoop, referees) |
 | `src/courtvision/tracking.py` | ByteTrack player tracking |
+| `src/courtvision/linking.py` | Join track pieces that broke apart (same team, reachable on the court) |
 | `src/courtvision/court.py` | Court types, landmarks, homographies, court drawing |
 | `src/courtvision/calibration.py` | Manual court setup and camera-pan tracking |
 | `src/courtvision/teams.py` | Split tracks into two teams by jersey color |

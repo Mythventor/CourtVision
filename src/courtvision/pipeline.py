@@ -20,8 +20,9 @@ import numpy as np
 
 from .events import EventLog
 from .jersey import JerseyVoter, read_number
+from .linking import link_tracks, relabel_frames, track_ends
 from .possession import FrameRecord, detect_events
-from .teams import cluster_teams, color_feature, torso_crop
+from .teams import cluster_teams, jersey_color, torso_crop
 from .video import VideoMeta, iter_frames, video_meta
 
 Progress = Callable[[float, str], None]
@@ -91,14 +92,17 @@ def run_tracking(
     detector=None,
     court_mapper=None,
     court_spec=None,
+    drop_off_court: bool | None = None,
 ) -> TrackingResult:
     """Detect and track players/ball/hoop, map the court, collect jersey colors.
 
     `detector` defaults to the Roboflow model from the config. `court_mapper` maps a frame
     to an image -> court homography (e.g. a CalibratedCourtMapper); by default it is the
     court keypoint model when `court.method` is "model", otherwise none (no 2D panel).
-    `court_spec` is the court the mapper maps onto. Tests pass fakes. Jersey reading is
-    off until `jersey.read_number` is implemented.
+    `court_spec` is the court the mapper maps onto. `drop_off_court` drops boxes whose
+    feet map off the court (default: `court.drop_off_court`; "auto" means only with a
+    manual court setup, which the user checked). Tests pass fakes. Jersey reading is off
+    until `jersey.read_number` is implemented.
     """
     from .court import CourtMapper, CourtSpec
     from .tracking import make_tracker
@@ -127,33 +131,57 @@ def run_tracking(
     H = None
 
     court = court_spec or CourtSpec.from_config(config["court"])
-    # Off by default: with a wrong court mapping it would drop real players
-    drop_off_court = config["court"].get("drop_off_court", False)
+    if drop_off_court is None:
+        setting = config["court"].get("drop_off_court", "auto")
+        # auto: only with a manual court setup (a wrong mapping would drop real players)
+        drop_off_court = court_spec is not None if setting == "auto" else bool(setting)
     slack = config["court"].get("off_court_slack_ft", 2.0)
     bottom_margin = config["detection"].get("bottom_margin", 0.01)
-    dropped = 0
+    max_size = (config["detection"].get("max_height_ft", 9.5),
+                config["detection"].get("max_width_ft", 7.0))
+    dropped = {"cut_off": 0, "too_big": 0, "off_court": 0}
+    timing = defaultdict(float)   # seconds spent per stage
+    clock = time.perf_counter
 
-    for n, (idx, t, frame) in enumerate(iter_frames(video_path, stride, start_s, end)):
+    frames_iter = iter(iter_frames(video_path, stride, start_s, end))
+    n = -1
+    while True:
+        t0 = clock()
+        try:
+            idx, t, frame = next(frames_iter)
+        except StopIteration:
+            break
+        n += 1
+        t1 = clock()
         dets = detector(frame)
+        t2 = clock()
         if n % every_n == 0:
             H = court_mapper(frame)
+        t3 = clock()
         candidates = dets.players
         if len(candidates):
             keep = feet_visible(candidates.xyxy, frame.shape[0], bottom_margin)
+            dropped["cut_off"] += int((~keep).sum())
+            size_ok = plausible_size(candidates.xyxy, frame.shape[0], H, *max_size)
+            dropped["too_big"] += int((keep & ~size_ok).sum())
+            keep &= size_ok
             if H is not None and drop_off_court:
-                keep &= feet_on_court(candidates.xyxy, H, court, slack)
-            dropped += int((~keep).sum())
+                on_court = feet_on_court(candidates.xyxy, H, court, slack)
+                dropped["off_court"] += int((keep & ~on_court).sum())
+                keep &= on_court
             candidates = candidates[keep]
         players = tracker(candidates)
         track_ids = players.tracker_id if players.tracker_id is not None else np.zeros(0, int)
 
         for xyxy, track_id in zip(players.xyxy, track_ids):
-            crop = torso_crop(frame, xyxy)
-            feature = color_feature(crop)
-            if feature is not None:
-                colors[int(track_id)].append(feature)
+            colors[int(track_id)].append(jersey_color(frame, xyxy))
             if read_jerseys:
-                jerseys.add(int(track_id), read_number(crop))
+                jerseys.add(int(track_id), read_number(torso_crop(frame, xyxy)))
+        t4 = clock()
+        timing["decode"] += t1 - t0
+        timing["detection"] += t2 - t1
+        timing["court"] += t3 - t2
+        timing["tracking"] += t4 - t3
 
         ball = None
         if len(dets.ball):
@@ -171,8 +199,22 @@ def run_tracking(
             progress((t - start_s) / span,
                      f"Tracking {t - start_s:.0f}s / {span:.0f}s of video ({fps:.1f} frames/s)")
 
-    result.clusters, result.cluster_colors = cluster_teams(colors)
-    result.numbers = jerseys.assignments()
+    teams, _ = cluster_teams(colors)
+    tracks_before = len(teams)
+    link = config["tracking"]
+    chain = link_tracks(result.frames, teams,
+                        max_gap_s=link.get("link_max_gap_s", 4.0),
+                        max_speed_ftps=link.get("link_max_speed_ftps", 20.0),
+                        slack_ft=link.get("link_slack_ft", 4.0))
+    relabel_frames(result.frames, chain)
+    joined: dict[int, list[np.ndarray]] = defaultdict(list)
+    for tid, feats in colors.items():
+        joined[chain.get(tid, tid)].extend(feats)
+    result.clusters, result.cluster_colors = cluster_teams(joined)
+    result.numbers = {}
+    for tid, number in jerseys.assignments().items():
+        if number is not None or chain.get(tid, tid) not in result.numbers:
+            result.numbers[chain.get(tid, tid)] = number
     result.court_spec = court.to_dict()
     elapsed = time.time() - started
     frames = len(result.frames)
@@ -181,13 +223,72 @@ def run_tracking(
         "seconds": round(elapsed, 1),
         "frames_per_second": round(frames / elapsed, 2) if elapsed else None,
         "tracks": len(result.clusters),
+        "tracks_before_joining": tracks_before,
+        "tracks_over_10s": sum(last.t - first.t > 10
+                               for first, last in track_ends(result.frames).values()),
         "court_mapped": round(sum(f.court_H is not None for f in result.frames) / frames, 3)
         if frames else 0.0,
         "ball_found": round(sum(f.ball_xyxy is not None for f in result.frames) / frames, 3)
         if frames else 0.0,
-        "off_court_dropped": dropped,
+        "dropped": dropped,
+        # milliseconds per analyzed frame, per stage
+        "ms_per_frame": {k: round(1000 * v / frames, 1) for k, v in timing.items()}
+        if frames else {},
+        "detector_device": getattr(detector, "device", None),
     }
     return result
+
+
+def pixels_per_foot(points: np.ndarray, H: np.ndarray) -> np.ndarray:
+    """Image scale (pixels per foot) at floor points, across the camera's view.
+
+    Maps each point to the court, steps 1 ft along both court axes and back to the image,
+    and takes the larger of the two stretches (the direction not foreshortened by the
+    camera's tilt). A standing person at that spot is about this many pixels per foot
+    tall. NaN where the mapping is unusable (e.g. points near the horizon).
+    """
+    import cv2
+
+    from .court import to_court
+
+    try:
+        H_inv = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return np.full(len(points), np.nan)
+    c = to_court(points, H)
+    steps = np.concatenate([c, c + [1.0, 0.0], c + [0.0, 1.0]]).reshape(-1, 1, 2)
+    img = cv2.perspectiveTransform(steps.astype(np.float64), H_inv).reshape(3, -1, 2)
+    J = np.stack([img[1] - img[0], img[2] - img[0]], axis=2)        # (N, 2, 2)
+    with np.errstate(invalid="ignore"):
+        scale = np.linalg.svd(J, compute_uv=False)[:, 0]
+    scale[~np.isfinite(scale) | (scale <= 0)] = np.nan
+    return scale
+
+
+def plausible_size(
+    xyxy: np.ndarray, frame_height: int, H: np.ndarray | None = None,
+    max_height_ft: float = 9.5, max_width_ft: float = 7.0,
+) -> np.ndarray:
+    """Mask of boxes that are not far bigger than a person standing where the box is.
+
+    With a court mapping, the box size is converted to feet at the box's feet, so players
+    near the camera (big in the image) and far away (small) are judged alike; this drops
+    e.g. one box around a curtain and the scorer's table. The limits leave room for
+    jumps, raised arms and two players in one box. Without a mapping, only boxes taller
+    than 60% of the frame are dropped.
+    """
+    w = xyxy[:, 2] - xyxy[:, 0]
+    h = xyxy[:, 3] - xyxy[:, 1]
+    keep = h <= 0.6 * frame_height
+    if H is not None and len(xyxy):
+        feet = np.column_stack([(xyxy[:, 0] + xyxy[:, 2]) / 2, xyxy[:, 3]])
+        ppf = pixels_per_foot(feet, H)
+        known = np.isfinite(ppf)
+        too_big = np.zeros(len(xyxy), bool)
+        too_big[known] = ((h[known] > max_height_ft * ppf[known])
+                          | (w[known] > max_width_ft * ppf[known]))
+        keep &= ~too_big
+    return keep
 
 
 def feet_visible(xyxy: np.ndarray, frame_height: int, margin: float) -> np.ndarray:

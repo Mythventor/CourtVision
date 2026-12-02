@@ -21,6 +21,10 @@ detection:
   model_id: basketball-player-detection-3-ycjdo/4
   confidence: 0.3
   bottom_margin: 0.01          # drop player boxes touching the bottom edge (feet not visible)
+  # Drop player boxes bigger than this (in feet, at the box's spot on the court). Needs the
+  # court mapping; without it only boxes taller than 60% of the frame are dropped.
+  max_height_ft: 9.5
+  max_width_ft: 7.0
   # Model class names for each role (a role can have several classes)
   classes:
     player: [player, player-in-possession, player-jump-shot, player-layup-dunk, player-shot-block]
@@ -39,12 +43,14 @@ court:
   length_ft: null              # set to override the standard's court length
   width_ft: null
   # Pan tracking (manual method)
-  track_width: 960             # frame width used for feature matching
+  track_width: 640             # frame width used for feature matching (smaller = faster)
+  track_features: 1000         # background features matched per frame
   track_min_inliers: 40        # matched background points needed to trust a frame
   track_reanchor_every: 10     # match directly to the calibration frame every N frames
-  # Drop "players" whose feet map more than off_court_slack_ft off the court. Off until the
-  # court mapping is checked for a gym; with a wrong mapping it would drop real players.
-  drop_off_court: false
+  # Drop "players" whose feet map more than off_court_slack_ft off the court (spectators,
+  # bench, scorer's table). auto = only with a manual court setup, which you checked; a
+  # wrong mapping would drop real players. Also true / false.
+  drop_off_court: auto
   off_court_slack_ft: 2
   every_n: 2                   # update the court mapping every Nth analyzed frame
   # --- method: model -------------------------------------------------------------------
@@ -93,6 +99,11 @@ court:
 tracking:
   track_activation_threshold: 0.25
   lost_track_buffer: 60
+  # Join a track that ends to one starting soon after on the same team, if the player
+  # could have run between the two spots (on the court; needs the court mapping beyond 1 s)
+  link_max_gap_s: 4
+  link_max_speed_ftps: 20
+  link_slack_ft: 4
 
 jersey:
   min_votes: 3                 # minimum readings before trusting a jersey number

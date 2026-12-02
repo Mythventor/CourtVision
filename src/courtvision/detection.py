@@ -69,6 +69,40 @@ def gpu_status() -> str:
     return " | ".join(parts)
 
 
+def model_device(model, depth: int = 3) -> str | None:
+    """Find the ONNX Runtime session or torch module inside a loaded model and report
+    the device it actually uses (best effort; None if not found)."""
+    seen: set[int] = set()
+
+    def visit(obj, level):
+        if obj is None or id(obj) in seen or level > depth:
+            return None
+        seen.add(id(obj))
+        if hasattr(obj, "get_providers") and callable(obj.get_providers):   # ort.InferenceSession
+            try:
+                providers = obj.get_providers()
+                gpu = any(p in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+                          for p in providers)
+                return f"{'GPU' if gpu else 'CPU'} ({providers[0]})"
+            except Exception:  # noqa: BLE001
+                return None
+        if hasattr(obj, "parameters") and callable(obj.parameters):        # torch module
+            try:
+                return f"torch {next(obj.parameters()).device}"
+            except Exception:  # noqa: BLE001
+                pass
+        children = vars(obj).values() if hasattr(obj, "__dict__") else []
+        for child in children:
+            if isinstance(child, (str, bytes, int, float, bool, list, dict, tuple, set)):
+                continue
+            found = visit(child, level + 1)
+            if found:
+                return found
+        return None
+
+    return visit(model, 0)
+
+
 class Detector:
     def __init__(self, det_config: dict[str, Any]):
         prepare_gpu()
@@ -86,6 +120,11 @@ class Detector:
 
         result = self.model.infer(frame, confidence=self.confidence)[0]
         return split_roles(sv.Detections.from_inference(result), self.classes)
+
+    @property
+    def device(self) -> str | None:
+        """Where the model runs, e.g. "GPU (CUDAExecutionProvider)", if it can be found."""
+        return model_device(self.model)
 
     def class_names(self) -> list[str]:
         """Class names the model can output (to check the config against)."""

@@ -110,9 +110,9 @@ class Calibration:
 class CameraTracker:
     """Estimates the homography from each frame to the reference frame as the camera pans."""
 
-    def __init__(self, reference_bgr: np.ndarray, work_width: int = 960,
+    def __init__(self, reference_bgr: np.ndarray, work_width: int = 640,
                  mask: list[list[float]] | None = None, min_inliers: int = 40,
-                 reanchor_every: int = 10, features: int = 3000):
+                 reanchor_every: int = 10, features: int = 1000):
         import cv2
 
         self.work_width = work_width
@@ -207,7 +207,8 @@ class CalibratedCourtMapper:
             raise ValueError("Calibration needs at least 4 points")
         self.tracker = CameraTracker(
             reference_bgr,
-            work_width=court_cfg.get("track_width", 960),
+            work_width=court_cfg.get("track_width", 640),
+            features=court_cfg.get("track_features", 1000),
             mask=court_cfg.get("track_mask"),
             min_inliers=court_cfg.get("track_min_inliers", 40),
             reanchor_every=court_cfg.get("track_reanchor_every", 10),
